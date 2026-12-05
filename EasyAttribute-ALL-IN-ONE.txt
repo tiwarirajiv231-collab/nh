@@ -1,0 +1,703 @@
+TASK FOR AI: Build this Fabric mod (Minecraft 1.21.1, Java 21) into a .jar and give me the jar.
+Recreate each file below at the given path, then run: ./gradlew build  -> output: build/libs/easy-attribute-1.0.0.jar
+Requires internet (Fabric Maven, Mojang). If you cannot run a build, say so instead of faking a jar.
+(gradle wrapper jar/scripts are not included: run 'gradle wrapper --gradle-version 8.10.2' or use an installed Gradle 8.10+.)
+
+=================== FILE: settings.gradle ===================
+pluginManagement {
+    repositories {
+        maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+rootProject.name = 'easy-attribute'
+
+=================== FILE: build.gradle ===================
+plugins {
+    id 'fabric-loom' version '1.7-SNAPSHOT'
+    id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": inputs.properties.version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+    it.options.encoding = "UTF-8"
+}
+
+java {
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+=================== FILE: gradle.properties ===================
+org.gradle.jvmargs=-Xmx2G
+org.gradle.parallel=true
+
+# Fabric (see https://fabricmc.net/develop)
+minecraft_version=1.21.1
+yarn_mappings=1.21.1+build.3
+loader_version=0.16.9
+fabric_version=0.105.0+1.21.1
+
+# Mod
+mod_version=1.0.0
+maven_group=com.easyattribute
+archives_base_name=easy-attribute
+
+=================== FILE: src/main/resources/fabric.mod.json ===================
+{
+  "schemaVersion": 1,
+  "id": "easyattribute",
+  "version": "${version}",
+  "name": "Easy Attribute",
+  "description": "Swap any two hotbar slots with one custom key. Fully configurable in-game, client-side only.",
+  "authors": ["Easy Attribute"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.easyattribute.EasyAttributeClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
+
+=================== FILE: src/main/resources/assets/easyattribute/lang/en_us.json ===================
+{
+  "key.easyattribute.open_menu": "Open Easy Attribute Menu",
+  "key.categories.easyattribute": "Easy Attribute"
+}
+
+=================== FILE: src/main/java/com/easyattribute/config/SwapCombo.java ===================
+package com.easyattribute.config;
+
+/** One hotbar swap combination: slots are stored 1-9 (as the player sees them). */
+public class SwapCombo {
+    public int slotA = 1;
+    public int slotB = 9;
+    /** GLFW key code, or -1 when unbound. */
+    public int keyCode = -1;
+    public boolean enabled = true;
+
+    public SwapCombo() {
+    }
+
+    public SwapCombo(int slotA, int slotB, int keyCode, boolean enabled) {
+        this.slotA = slotA;
+        this.slotB = slotB;
+        this.keyCode = keyCode;
+        this.enabled = enabled;
+    }
+}
+
+=================== FILE: src/main/java/com/easyattribute/config/EasyAttributeConfig.java ===================
+package com.easyattribute.config;
+
+import com.easyattribute.EasyAttributeClient;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParseException;
+import net.fabricmc.loader.api.FabricLoader;
+import org.lwjgl.glfw.GLFW;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+/** JSON config stored at .minecraft/config/easyattribute.json. Saved on every change. */
+public final class EasyAttributeConfig {
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Path PATH = FabricLoader.getInstance().getConfigDir().resolve("easyattribute.json");
+    private static EasyAttributeConfig instance;
+
+    public boolean showNotifications = true;
+    public List<SwapCombo> combos = new ArrayList<>();
+
+    public static EasyAttributeConfig get() {
+        if (instance == null) {
+            load();
+        }
+        return instance;
+    }
+
+    public static void load() {
+        EasyAttributeConfig loaded = null;
+        boolean needsSave = false;
+
+        if (Files.exists(PATH)) {
+            try (Reader reader = Files.newBufferedReader(PATH, StandardCharsets.UTF_8)) {
+                loaded = GSON.fromJson(reader, EasyAttributeConfig.class);
+            } catch (IOException | JsonParseException e) {
+                EasyAttributeClient.LOGGER.error("Could not read config, backing it up and using defaults", e);
+                try {
+                    Files.move(PATH, PATH.resolveSibling("easyattribute.json.bak"), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException ignored) {
+                    // nothing more we can do
+                }
+            }
+        }
+
+        if (loaded == null) {
+            loaded = defaults();
+            needsSave = true;
+        }
+        loaded.sanitize();
+        instance = loaded;
+        if (needsSave) {
+            save();
+        }
+    }
+
+    public static void save() {
+        if (instance == null) {
+            return;
+        }
+        try {
+            Path tmp = PATH.resolveSibling("easyattribute.json.tmp");
+            Files.writeString(tmp, GSON.toJson(instance), StandardCharsets.UTF_8);
+            Files.move(tmp, PATH, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            EasyAttributeClient.LOGGER.error("Could not save config", e);
+        }
+    }
+
+    private static EasyAttributeConfig defaults() {
+        EasyAttributeConfig cfg = new EasyAttributeConfig();
+        cfg.combos.add(new SwapCombo(1, 9, GLFW.GLFW_KEY_G, true));
+        cfg.combos.add(new SwapCombo(2, 8, GLFW.GLFW_KEY_H, true));
+        cfg.combos.add(new SwapCombo(3, 7, GLFW.GLFW_KEY_J, true));
+        cfg.combos.add(new SwapCombo(4, 6, GLFW.GLFW_KEY_K, true));
+        return cfg;
+    }
+
+    /** Repairs hand-edited or corrupt values so the rest of the mod can trust the data. */
+    private void sanitize() {
+        if (combos == null) {
+            combos = new ArrayList<>();
+        }
+        combos.removeIf(Objects::isNull);
+        Set<Integer> usedKeys = new HashSet<>();
+        for (SwapCombo c : combos) {
+            c.slotA = clampSlot(c.slotA);
+            c.slotB = clampSlot(c.slotB);
+            if (c.slotA == c.slotB) {
+                c.slotB = c.slotA == 9 ? 1 : c.slotA + 1;
+            }
+            if (c.keyCode < GLFW.GLFW_KEY_SPACE || c.keyCode > GLFW.GLFW_KEY_LAST) {
+                c.keyCode = -1;
+            }
+            if (c.keyCode != -1 && !usedKeys.add(c.keyCode)) {
+                c.keyCode = -1; // duplicate key: first combination keeps it
+            }
+        }
+    }
+
+    private static int clampSlot(int slot) {
+        return Math.max(1, Math.min(9, slot));
+    }
+}
+
+=================== FILE: src/main/java/com/easyattribute/gui/EasyAttributeScreen.java ===================
+package com.easyattribute.gui;
+
+import com.easyattribute.config.EasyAttributeConfig;
+import com.easyattribute.config.SwapCombo;
+import com.easyattribute.logic.HotbarSwapper;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.tooltip.Tooltip;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.text.Text;
+import net.minecraft.util.Formatting;
+import org.lwjgl.glfw.GLFW;
+
+import java.util.List;
+
+/** Paged list editor for hotbar swap combinations. Every change is saved immediately. */
+public class EasyAttributeScreen extends Screen {
+    private static final int ROW_H = 24;
+    private static final int ROW_W = 306;
+    private static final int TOP = 42;
+
+    private final Screen parent;
+    private final EasyAttributeConfig config = EasyAttributeConfig.get();
+
+    private int page = 0;
+    private int rowsPerPage = 5;
+    private SwapCombo listening = null;
+    private Text status = Text.empty();
+
+    public EasyAttributeScreen(Screen parent) {
+        super(Text.literal("Easy Attribute - Hotbar Swaps"));
+        this.parent = parent;
+    }
+
+    @Override
+    protected void init() {
+        List<SwapCombo> combos = config.combos;
+        rowsPerPage = Math.max(1, (height - TOP - 72) / ROW_H);
+        int pages = pageCount();
+        page = Math.max(0, Math.min(page, pages - 1));
+
+        int left = width / 2 - ROW_W / 2;
+        int start = page * rowsPerPage;
+        int end = Math.min(combos.size(), start + rowsPerPage);
+
+        for (int i = start; i < end; i++) {
+            final SwapCombo c = combos.get(i);
+            int y = TOP + (i - start) * ROW_H;
+
+            // Slot A
+            addDrawableChild(ButtonWidget.builder(slotText(c.slotA), b -> {
+                        c.slotA = nextSlot(c.slotA, c.slotB, Screen.hasShiftDown() ? -1 : 1);
+                        b.setMessage(slotText(c.slotA));
+                        changed();
+                    })
+                    .dimensions(left + 20, y, 50, 20)
+                    .tooltip(Tooltip.of(Text.literal("First slot. Click = next, Shift+click = previous")))
+                    .build());
+
+            // Slot B
+            addDrawableChild(ButtonWidget.builder(slotText(c.slotB), b -> {
+                        c.slotB = nextSlot(c.slotB, c.slotA, Screen.hasShiftDown() ? -1 : 1);
+                        b.setMessage(slotText(c.slotB));
+                        changed();
+                    })
+                    .dimensions(left + 94, y, 50, 20)
+                    .tooltip(Tooltip.of(Text.literal("Second slot. Click = next, Shift+click = previous")))
+                    .build());
+
+            // Key
+            addDrawableChild(ButtonWidget.builder(keyText(c), b -> {
+                        listening = c;
+                        setStatus(Text.literal("Press a key for combination #" + (config.combos.indexOf(c) + 1)
+                                + "  (Esc = cancel, Backspace = unbind)").formatted(Formatting.YELLOW));
+                        clearAndInit();
+                    })
+                    .dimensions(left + 148, y, 90, 20)
+                    .tooltip(Tooltip.of(Text.literal("Click, then press the key you want to use")))
+                    .build());
+
+            // Enabled toggle
+            addDrawableChild(ButtonWidget.builder(onOff(c.enabled), b -> {
+                        c.enabled = !c.enabled;
+                        b.setMessage(onOff(c.enabled));
+                        changed();
+                    })
+                    .dimensions(left + 242, y, 40, 20)
+                    .tooltip(Tooltip.of(Text.literal("Enable / disable this combination")))
+                    .build());
+
+            // Remove
+            addDrawableChild(ButtonWidget.builder(Text.literal("X").formatted(Formatting.RED), b -> {
+                        config.combos.remove(c);
+                        if (listening == c) {
+                            listening = null;
+                        }
+                        changed();
+                        setStatus(Text.literal("Combination removed").formatted(Formatting.GRAY));
+                        clearAndInit();
+                    })
+                    .dimensions(left + 286, y, 20, 20)
+                    .tooltip(Tooltip.of(Text.literal("Remove this combination")))
+                    .build());
+        }
+
+        int cx = width / 2;
+        int by = height - 28;
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Swap notifications: " + (config.showNotifications ? "ON" : "OFF")), b -> {
+                    config.showNotifications = !config.showNotifications;
+                    b.setMessage(Text.literal("Swap notifications: " + (config.showNotifications ? "ON" : "OFF")));
+                    changed();
+                })
+                .dimensions(cx - 100, height - 52, 200, 20)
+                .build());
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("+ Add Combination"), b -> {
+                    config.combos.add(new SwapCombo(1, 9, -1, true));
+                    page = pageCount() - 1;
+                    changed();
+                    setStatus(Text.literal("Added. Click its key button to assign a key.").formatted(Formatting.GREEN));
+                    clearAndInit();
+                })
+                .dimensions(cx - 155, by, 90, 20)
+                .build());
+
+        ButtonWidget prev = addDrawableChild(ButtonWidget.builder(Text.literal("<"), b -> {
+                    page--;
+                    clearAndInit();
+                })
+                .dimensions(cx - 58, by, 20, 20)
+                .build());
+        prev.active = page > 0;
+
+        ButtonWidget next = addDrawableChild(ButtonWidget.builder(Text.literal(">"), b -> {
+                    page++;
+                    clearAndInit();
+                })
+                .dimensions(cx + 38, by, 20, 20)
+                .build());
+        next.active = page < pages - 1;
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Done"), b -> close())
+                .dimensions(cx + 65, by, 90, 20)
+                .build());
+    }
+
+    @Override
+    public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        super.render(context, mouseX, mouseY, delta);
+
+        context.drawCenteredTextWithShadow(textRenderer, title, width / 2, 12, 0xFFFFFF);
+        context.drawCenteredTextWithShadow(textRenderer, status, width / 2, 26, 0xFFFFFF);
+
+        int left = width / 2 - ROW_W / 2;
+        int start = page * rowsPerPage;
+        int end = Math.min(config.combos.size(), start + rowsPerPage);
+        for (int i = start; i < end; i++) {
+            int y = TOP + (i - start) * ROW_H;
+            context.drawTextWithShadow(textRenderer, "#" + (i + 1), left, y + 6, 0xAAAAAA);
+            context.drawCenteredTextWithShadow(textRenderer, Text.literal("<->"), left + 82, y + 6, 0xFFFFFF);
+        }
+
+        if (config.combos.isEmpty()) {
+            context.drawCenteredTextWithShadow(textRenderer,
+                    Text.literal("No combinations yet - click \"+ Add Combination\""), width / 2, TOP + 8, 0xAAAAAA);
+        }
+
+        context.drawCenteredTextWithShadow(textRenderer,
+                Text.literal((page + 1) + "/" + pageCount()), width / 2, height - 22, 0xFFFFFF);
+        context.drawCenteredTextWithShadow(textRenderer,
+                Text.literal("Click slot to cycle (Shift = back). Settings save automatically."),
+                width / 2, height - 66, 0x888888);
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (listening != null) {
+            SwapCombo c = listening;
+            if (keyCode == GLFW.GLFW_KEY_UNKNOWN) {
+                return true;
+            }
+            if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                listening = null;
+                setStatus(Text.literal("Cancelled").formatted(Formatting.GRAY));
+            } else if (keyCode == GLFW.GLFW_KEY_BACKSPACE) {
+                c.keyCode = -1;
+                listening = null;
+                changed();
+                setStatus(Text.literal("Key unbound").formatted(Formatting.GRAY));
+            } else {
+                Text conflict = findConflict(c, keyCode);
+                if (conflict != null) {
+                    // keep listening so the player can try another key
+                    setStatus(conflict.copy().formatted(Formatting.RED));
+                } else {
+                    c.keyCode = keyCode;
+                    listening = null;
+                    changed();
+                    setStatus(Text.literal("Key set to ").formatted(Formatting.GREEN)
+                            .append(keyName(keyCode)));
+                }
+            }
+            clearAndInit();
+            return true;
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
+    }
+
+    @Override
+    public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (listening != null) {
+            listening = null;
+            setStatus(Text.literal("Cancelled").formatted(Formatting.GRAY));
+            clearAndInit();
+            return true;
+        }
+        return super.mouseClicked(mouseX, mouseY, button);
+    }
+
+    @Override
+    public void close() {
+        EasyAttributeConfig.save();
+        HotbarSwapper.resetState();
+        if (client != null) {
+            client.setScreen(parent);
+        }
+    }
+
+    @Override
+    public boolean shouldPause() {
+        return false;
+    }
+
+    // ---- helpers -------------------------------------------------------------------------
+
+    private void changed() {
+        EasyAttributeConfig.save();
+        HotbarSwapper.resetState();
+    }
+
+    private void setStatus(Text text) {
+        this.status = text;
+    }
+
+    private int pageCount() {
+        return Math.max(1, (config.combos.size() + rowsPerPage - 1) / rowsPerPage);
+    }
+
+    private static int nextSlot(int current, int other, int dir) {
+        int v = current;
+        do {
+            v += dir;
+            if (v > 9) {
+                v = 1;
+            }
+            if (v < 1) {
+                v = 9;
+            }
+        } while (v == other);
+        return v;
+    }
+
+    private static Text slotText(int slot) {
+        return Text.literal("Slot " + slot);
+    }
+
+    private static Text onOff(boolean on) {
+        return on ? Text.literal("ON").formatted(Formatting.GREEN) : Text.literal("OFF").formatted(Formatting.RED);
+    }
+
+    private static Text keyName(int keyCode) {
+        return InputUtil.Type.KEYSYM.createFromCode(keyCode).getLocalizedText();
+    }
+
+    private Text keyText(SwapCombo c) {
+        if (listening == c) {
+            return Text.literal("> press a key <").formatted(Formatting.YELLOW);
+        }
+        if (c.keyCode < 0) {
+            return Text.literal("Unbound").formatted(Formatting.GRAY);
+        }
+        return keyName(c.keyCode);
+    }
+
+    /** Returns a message if the key is already used by another combination or a Minecraft control. */
+    private Text findConflict(SwapCombo self, int keyCode) {
+        List<SwapCombo> combos = config.combos;
+        for (int i = 0; i < combos.size(); i++) {
+            SwapCombo o = combos.get(i);
+            if (o != self && o.keyCode == keyCode) {
+                return Text.literal("That key is already used by combination #" + (i + 1) + ". Pick another key.");
+            }
+        }
+        String translationKey = InputUtil.Type.KEYSYM.createFromCode(keyCode).getTranslationKey();
+        for (KeyBinding kb : client.options.allKeys) {
+            if (!kb.isUnbound() && kb.getBoundKeyTranslationKey().equals(translationKey)) {
+                return Text.literal("That key is already used by Minecraft: ")
+                        .append(Text.translatable(kb.getTranslationKey()))
+                        .append(Text.literal(". Pick another key."));
+            }
+        }
+        return null;
+    }
+}
+
+=================== FILE: src/main/java/com/easyattribute/EasyAttributeClient.java ===================
+package com.easyattribute;
+
+import com.easyattribute.config.EasyAttributeConfig;
+import com.easyattribute.gui.EasyAttributeScreen;
+import com.easyattribute.logic.HotbarSwapper;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import org.lwjgl.glfw.GLFW;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+public class EasyAttributeClient implements ClientModInitializer {
+    public static final String MOD_ID = "easyattribute";
+    public static final Logger LOGGER = LoggerFactory.getLogger("EasyAttribute");
+
+    private static KeyBinding openMenuKey;
+    private static boolean openMenuRequested;
+
+    @Override
+    public void onInitializeClient() {
+        EasyAttributeConfig.load();
+
+        openMenuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.easyattribute.open_menu",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_U,
+                "key.categories.easyattribute"));
+
+        ClientTickEvents.END_CLIENT_TICK.register(EasyAttributeClient::onTick);
+
+        // /easyattribute (client-side command, never sent to the server) also opens the menu.
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                dispatcher.register(ClientCommandManager.literal("easyattribute").executes(ctx -> {
+                    openMenuRequested = true;
+                    return 1;
+                })));
+    }
+
+    private static void onTick(MinecraftClient client) {
+        while (openMenuKey.wasPressed()) {
+            openMenuRequested = true;
+        }
+        if (openMenuRequested && client.currentScreen == null) {
+            openMenuRequested = false;
+            HotbarSwapper.resetState();
+            client.setScreen(new EasyAttributeScreen(null));
+        }
+        HotbarSwapper.tick(client);
+    }
+}
+
+=================== FILE: src/main/java/com/easyattribute/logic/HotbarSwapper.java ===================
+package com.easyattribute.logic;
+
+import com.easyattribute.config.EasyAttributeConfig;
+import com.easyattribute.config.SwapCombo;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.item.ItemStack;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.MutableText;
+import net.minecraft.text.Text;
+import net.minecraft.util.Formatting;
+
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Polls the configured keys once per client tick and performs swaps through the normal
+ * inventory click (SlotActionType.SWAP) - the same action vanilla sends when you hover a
+ * slot in your inventory and press a number key.
+ */
+public final class HotbarSwapper {
+    /** Combos whose key is currently held (so a swap fires once per key press). */
+    private static final Set<SwapCombo> DOWN = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    private HotbarSwapper() {
+    }
+
+    public static void resetState() {
+        DOWN.clear();
+    }
+
+    public static void tick(MinecraftClient client) {
+        ClientPlayerEntity player = client.player;
+        if (player == null || client.interactionManager == null) {
+            DOWN.clear();
+            return;
+        }
+        List<SwapCombo> combos = EasyAttributeConfig.get().combos;
+        if (combos.isEmpty()) {
+            return;
+        }
+
+        long window = client.getWindow().getHandle();
+        boolean canAct = client.currentScreen == null;
+
+        for (SwapCombo combo : combos) {
+            if (combo.keyCode < 0) {
+                DOWN.remove(combo);
+                continue;
+            }
+            if (!InputUtil.isKeyPressed(window, combo.keyCode)) {
+                DOWN.remove(combo);
+                continue;
+            }
+            // add() is true only on the first tick the key is down
+            if (DOWN.add(combo) && canAct && combo.enabled) {
+                swap(client, player, combo);
+            }
+        }
+    }
+
+    private static void swap(MinecraftClient client, ClientPlayerEntity player, SwapCombo combo) {
+        if (player.isSpectator() || player.currentScreenHandler != player.playerScreenHandler) {
+            return;
+        }
+        int a = combo.slotA - 1;
+        int b = combo.slotB - 1;
+        if (a == b || a < 0 || b < 0 || a > 8 || b > 8) {
+            return;
+        }
+
+        ItemStack stackA = player.getInventory().getStack(a).copy();
+        ItemStack stackB = player.getInventory().getStack(b).copy();
+        if (stackA.isEmpty() && stackB.isEmpty()) {
+            notify(client, Text.literal("Slots " + combo.slotA + " and " + combo.slotB + " are both empty").formatted(Formatting.GRAY));
+            return;
+        }
+
+        // Player screen handler: hotbar slots are indices 36-44. Button = hotbar slot to swap with.
+        client.interactionManager.clickSlot(player.playerScreenHandler.syncId, 36 + a, b, SlotActionType.SWAP, player);
+
+        MutableText msg = Text.literal("Swapped slot " + combo.slotA + " (").formatted(Formatting.GREEN)
+                .append(describe(stackA))
+                .append(Text.literal(") <-> slot " + combo.slotB + " (").formatted(Formatting.GREEN))
+                .append(describe(stackB))
+                .append(Text.literal(")").formatted(Formatting.GREEN));
+        notify(client, msg);
+    }
+
+    private static Text describe(ItemStack stack) {
+        return stack.isEmpty() ? Text.literal("empty").formatted(Formatting.GRAY) : stack.getName();
+    }
+
+    private static void notify(MinecraftClient client, Text text) {
+        if (EasyAttributeConfig.get().showNotifications) {
+            client.inGameHud.setOverlayMessage(text, false);
+        }
+    }
+}
+
